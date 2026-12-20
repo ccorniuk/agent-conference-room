@@ -1,0 +1,19 @@
+{
+  "user_name": "moderator",
+  "rooms_dir": "rooms",
+  "strip_api_env": true,
+  "max_a2a_rounds": 5,
+  "max_context_chars": 16000,
+  "default_timeout": 180,
+  "default_models": {
+    "claude": "",
+    "codex": "",
+    "gemini": ""
+  },
+  "custom_providers": {
+    "ollama-example": {
+      "command": ["ollama", "run", "{model}"],
+      "input_mode": "stdin"
+    }
+  }
+}
