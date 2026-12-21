@@ -35,6 +35,7 @@ That opens `http://127.0.0.1:8787` (pass `--no-browser` or `--port 9000` to cust
 | --- | --- | --- |
 | `claude` | `claude -p --output-format json` | Uses Claude Code CLI (`claude`). Model omitted by default so your CLI default applies. |
 | `codex` | `codex exec --ephemeral --json -o ... -` | Uses Codex CLI (`codex`). Read-only sandbox for `think`/`research`; scoped `workspace-write` for `produce`. |
+| `grok` | `grok --prompt-file ... --output-format json` | Uses official Grok CLI (`@xai-official/grok` + `grok login`). Strips `XAI_API_KEY` / `GROK_API_KEY` by default so subscription auth is used; `--tools=` for `think`. |
 | `gemini` | `gemini` (prompt over stdin) | Avoids OS command-line length limits on Windows. |
 | Custom CLI | Configured in `config.json` (`custom_providers`) | Example: Ollama, local wrapper scripts, or any CLI that reads stdin and writes stdout. Never uses `shell=True`. |
 | `manual` | Paste-in turns via UI drawer or `add-turn` | Seat Cursor, Antigravity, web chats, or teammates in the same transcript without an API bridge. |

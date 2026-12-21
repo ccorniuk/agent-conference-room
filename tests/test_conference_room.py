@@ -124,15 +124,52 @@ class TestConferenceRoomEngine(unittest.TestCase):
         self.assertEqual(cr.build_gemini_args("gemini", model=""), ["gemini"])
         self.assertEqual(cr.build_gemini_args("gemini", model="gemini-2.5-pro"), ["gemini", "-m", "gemini-2.5-pro"])
 
-        # Env stripping toggle
-        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "secret", "ANTHROPIC_API_KEY": "secret2", "KEEP_ME": "yes"}):
+        # Grok args across profiles
+        pf = self.base / "grok_prompt.txt"
+        pf.write_text("hi", encoding="utf-8")
+        g_think = cr.build_grok_args("grok.cmd", rule=rule, model="", profile="think", prompt_file=pf)
+        self.assertNotIn("-m", g_think)
+        self.assertIn("--prompt-file", g_think)
+        self.assertIn("--disable-web-search", g_think)
+        self.assertIn("--tools=", g_think)
+
+        g_res = cr.build_grok_args("grok.cmd", rule=rule, model="grok-test", profile="research", prompt_file=pf)
+        self.assertIn("-m", g_res)
+        self.assertNotIn("--disable-web-search", g_res)
+        self.assertIn("--disallowed-tools", g_res)
+
+        with self.assertRaises(ValueError):
+            cr.build_grok_args("grok.cmd", rule=rule, profile="produce", prompt_file=pf, artifacts_dir=None)
+        g_prod = cr.build_grok_args("grok.cmd", rule=rule, profile="produce", prompt_file=pf, artifacts_dir=art)
+        self.assertIn("--add-dir", g_prod)
+        self.assertIn("acceptEdits", g_prod)
+
+        # Env stripping toggle (includes XAI_API_KEY / GROK_API_KEY)
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "secret", "ANTHROPIC_API_KEY": "secret2", "XAI_API_KEY": "secret3", "GROK_API_KEY": "secret4", "KEEP_ME": "yes"}):
             stripped = cr.build_subprocess_env({**self.config, "strip_api_env": True})
             self.assertNotIn("OPENAI_API_KEY", stripped)
             self.assertNotIn("ANTHROPIC_API_KEY", stripped)
+            self.assertNotIn("XAI_API_KEY", stripped)
+            self.assertNotIn("GROK_API_KEY", stripped)
             self.assertEqual(stripped.get("KEEP_ME"), "yes")
 
             kept = cr.build_subprocess_env({**self.config, "strip_api_env": False})
             self.assertEqual(kept.get("OPENAI_API_KEY"), "secret")
+            self.assertEqual(kept.get("XAI_API_KEY"), "secret3")
+
+    def test_grok_provider_json_parsing(self) -> None:
+        fake_payload = json.dumps({
+            "is_error": False,
+            "result": "Grok conference reply",
+            "modelUsage": {"grok-4.7-build": {"outputTokens": 10}},
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+        })
+        with mock.patch.object(cr, "find_binary", return_value="grok.cmd"):
+            with mock.patch.object(cr, "_run_subprocess", return_value="warning: noise\n" + fake_payload):
+                res = cr.invoke_provider("grok", "Test prompt", config=self.config, profile="think")
+                self.assertEqual(res["answer"], "Grok conference reply")
+                self.assertEqual(res["model"], ["grok-4.7-build"])
+                self.assertEqual(res["provider"], "grok")
 
     def test_parse_codex_jsonl(self) -> None:
         raw = "\n".join([

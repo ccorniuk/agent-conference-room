@@ -39,7 +39,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 # Constants & defaults
 # ---------------------------------------------------------------------------
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HARD_MAX_A2A_ROUNDS = 10
 ROOM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 MAX_PROMPT_CHARS = 32000
@@ -56,6 +56,7 @@ MODE_TO_PROFILE = {
 BUILTIN_BINARIES: dict[str, tuple[str, ...]] = {
     "claude": ("claude", "claude.exe"),
     "codex": ("codex", "codex.exe", "codex.cmd"),
+    "grok": ("grok.cmd", "grok.exe", "grok"),
     "gemini": ("gemini", "gemini.exe", "gemini.cmd"),
 }
 
@@ -66,6 +67,8 @@ STRIP_ENV_PREFIXES = (
     "CLAUDE_CODE_OAUTH_",
     "CODEX_API_KEY",
     "CLAUDECODE",
+    "XAI_API_KEY",
+    "GROK_API_KEY",
 )
 
 PROFILE_ADDENDA = {
@@ -104,6 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_models": {
         "claude": "",
         "codex": "",
+        "grok": "",
         "gemini": "",
     },
     "custom_providers": {},
@@ -515,6 +519,51 @@ def build_codex_args(
     return args
 
 
+def build_grok_args(
+    cli: str,
+    *,
+    rule: str,
+    model: str = "",
+    profile: str = "think",
+    prompt_file: pathlib.Path,
+    artifacts_dir: pathlib.Path | None = None,
+) -> list[str]:
+    if profile not in PROFILE_ADDENDA:
+        raise ValueError(f"Unsupported profile: {profile!r}")
+    args = [
+        cli,
+        "--prompt-file",
+        str(prompt_file),
+        "--output-format",
+        "json",
+        "--no-memory",
+        "--no-subagents",
+        "--no-plan",
+        "--system-prompt",
+        rule,
+    ]
+    clean_model = str(model or "").strip()
+    if clean_model and clean_model.lower() != "default":
+        args.extend(["-m", clean_model])
+    if profile == "think":
+        args.extend(["--disable-web-search", "--max-turns", "1", "--tools="])
+    elif profile == "research":
+        args.extend(["--disallowed-tools", "Bash,Edit,Write,MultiEdit,NotebookEdit"])
+    elif profile == "produce":
+        if artifacts_dir is None:
+            raise ValueError("produce profile requires an artifacts directory")
+        args.extend([
+            "--add-dir",
+            str(artifacts_dir),
+            "--disable-web-search",
+            "--disallowed-tools",
+            "Bash",
+            "--permission-mode",
+            "acceptEdits",
+        ])
+    return args
+
+
 def build_gemini_args(cli: str, *, model: str = "") -> list[str]:
     """Build Gemini CLI arguments; prompt is sent over stdin to avoid Windows length limits."""
     args = [cli]
@@ -681,6 +730,31 @@ def invoke_provider(
             resolved, usage = parse_codex_jsonl(stdout_text)
             if not resolved:
                 resolved = [req_model] if req_model else ["codex"]
+
+        elif prov == "grok":
+            cli = find_binary(BUILTIN_BINARIES["grok"])
+            if not cli:
+                raise RuntimeError("Grok CLI ('grok') not found on PATH. Install @xai-official/grok or pick another provider.")
+            prompt_file = pathlib.Path(tmp) / "prompt.txt"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            args = build_grok_args(
+                cli,
+                rule=rule,
+                model=req_model,
+                profile=profile,
+                prompt_file=prompt_file,
+                artifacts_dir=artifacts_dir,
+            )
+            raw_out = _run_subprocess(args, input_text="", timeout=eff_timeout, env=env, cwd=work_cwd, label="grok")
+            idx = raw_out.find("{")
+            payload = json.loads(raw_out[idx:] if idx >= 0 else raw_out)
+            if payload.get("is_error"):
+                raise RuntimeError(f"Grok returned an error: {str(payload.get('result') or payload.get('text') or '')[:200]}")
+            text = str(payload.get("result") or payload.get("text") or "").strip()
+            if not text:
+                raise RuntimeError("Empty reply from Grok")
+            resolved = list((payload.get("modelUsage") or {}).keys()) or ([req_model] if req_model else ["grok"])
+            usage = payload.get("usage") or payload.get("modelUsage") or {}
 
         elif prov == "gemini":
             cli = find_binary(BUILTIN_BINARIES["gemini"])
