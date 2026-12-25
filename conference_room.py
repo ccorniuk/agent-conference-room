@@ -688,7 +688,7 @@ def _guard_windows_batch_args(args: list[str]) -> None:
     """Reject shell metacharacters when invoking Windows .cmd/.bat wrappers (BatBadBut mitigation)."""
     if os.name != "nt" or not args:
         return
-    if pathlib.Path(str(args[0])).suffix.lower() not in (".cmd", ".bat"):
+    if pathlib.PureWindowsPath(str(args[0])).suffix.lower() not in (".cmd", ".bat"):
         return
     for arg in args[1:]:
         if CMD_META_RE.search(str(arg)):
