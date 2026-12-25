@@ -1117,23 +1117,76 @@ class TestHTTPServer(unittest.TestCase):
                 sys.modules[mod_name] = orig_mod
 
     def test_serve_surfaces_internal_import_error(self) -> None:
-        fake_site = Path(self.tmp.name) / "broken-import-site"
-        fake_site.mkdir()
-        (fake_site / "server.py").write_text(
-            "import definitely_missing_internal_dep_xyz\n",
-            encoding="utf-8",
-        )
+        import io
+        import types
+
         mod_name = "_agent_conference_room_server"
         orig_mod = sys.modules.pop(mod_name, None)
+        sentinel = types.ModuleType(mod_name)
         try:
+            for label, src in (
+                ("import-error", "import definitely_missing_internal_dep_xyz\n"),
+                ("syntax-error", "def broken(:\n"),
+            ):
+                fake_site = Path(self.tmp.name) / f"broken-{label}-site"
+                fake_site.mkdir()
+                (fake_site / "server.py").write_text(src, encoding="utf-8")
+
+                # When no prior module exists, exit 2 cleanly and leave sys.modules clean
+                sys.modules.pop(mod_name, None)
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                    mock.patch.object(sys, "path", list(sys.path)),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                ):
+                    rc = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+                self.assertEqual(rc, 2)
+                self.assertIn("incompatible", stderr_buf.getvalue())
+                self.assertIn("standalone single-file CLI script", stderr_buf.getvalue())
+                self.assertNotIn(mod_name, sys.modules)
+
+                # When a prior module exists, exit 2 cleanly and restore it verbatim
+                sys.modules[mod_name] = sentinel
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                    mock.patch.object(sys, "path", list(sys.path)),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                ):
+                    rc = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+                self.assertEqual(rc, 2)
+                self.assertIn("incompatible", stderr_buf.getvalue())
+                self.assertIn("standalone single-file CLI script", stderr_buf.getvalue())
+                self.assertIs(sys.modules.get(mod_name), sentinel)
+
+            # Non-import RuntimeError still propagates and restores sys.modules verbatim
+            rt_site = Path(self.tmp.name) / "broken-runtime-site"
+            rt_site.mkdir()
+            (rt_site / "server.py").write_text(
+                "raise RuntimeError('boom inside server')\n",
+                encoding="utf-8",
+            )
+
+            sys.modules.pop(mod_name, None)
             with (
-                mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                mock.patch.object(cr, "__file__", str(rt_site / "conference_room.py")),
                 mock.patch.object(sys, "path", list(sys.path)),
             ):
-                with self.assertRaises(ModuleNotFoundError) as ctx:
+                with self.assertRaises(RuntimeError) as ctx:
                     cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
-            self.assertIn("definitely_missing_internal_dep_xyz", str(ctx.exception))
+            self.assertIn("boom inside server", str(ctx.exception))
             self.assertNotIn(mod_name, sys.modules)
+
+            sys.modules[mod_name] = sentinel
+            with (
+                mock.patch.object(cr, "__file__", str(rt_site / "conference_room.py")),
+                mock.patch.object(sys, "path", list(sys.path)),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+            self.assertIn("boom inside server", str(ctx.exception))
+            self.assertIs(sys.modules.get(mod_name), sentinel)
         finally:
             if orig_mod is None:
                 sys.modules.pop(mod_name, None)

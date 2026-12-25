@@ -2206,13 +2206,22 @@ def main(argv: list[str] | None = None) -> int:
             spec = importlib.util.spec_from_file_location(mod_name, srv_path)
             if spec is not None and spec.loader is not None:
                 loaded_mod = importlib.util.module_from_spec(spec)
+                missing = object()
+                previous = sys.modules.get(mod_name, missing)
                 sys.modules[mod_name] = loaded_mod
                 try:
                     spec.loader.exec_module(loaded_mod)
-                except BaseException:
-                    sys.modules.pop(mod_name, None)
-                    raise
-                conf_server = loaded_mod
+                except BaseException as exc:
+                    if previous is missing:
+                        sys.modules.pop(mod_name, None)
+                    else:
+                        sys.modules[mod_name] = previous
+                    if isinstance(exc, (ImportError, SyntaxError)):
+                        conf_server = None
+                    else:
+                        raise
+                else:
+                    conf_server = loaded_mod
         read_ui = getattr(conf_server, "_read_ui_text", None)
         if conf_server is None or not callable(read_ui) or read_ui() is None:
             sys.stderr.write(
