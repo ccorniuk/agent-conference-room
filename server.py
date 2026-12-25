@@ -7,8 +7,10 @@ Serves `ui.html` and a small JSON REST API backed by `conference_room.py`.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import pathlib
+import secrets
 import sys
 import urllib.parse
 import webbrowser
@@ -24,6 +26,64 @@ import conference_room as cr  # noqa: E402
 
 UI_FILE = SCRIPT_DIR / "ui.html"
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host header into (lowercased_host_without_brackets, port_or_None)."""
+    value = (raw_host or "").strip()
+    if not value or any(ch in value for ch in " \t\r\n/\\@"):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        host = value[1:end].lower()
+        rest = value[end + 1:]
+        if not rest:
+            return host, None
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            return None
+        return host, int(rest[1:])
+    if ":" in value:
+        host_part, port_part = value.rsplit(":", 1)
+        if ":" in host_part or not port_part.isdigit():
+            return None
+        return host_part.lower(), int(port_part)
+    return value.lower(), None
+
+
+def _parse_int_field(
+    body: dict[str, Any],
+    key: str,
+    default: int | None = None,
+    *,
+    min_value: int | None = None,
+) -> int | None:
+    if key not in body or body[key] is None:
+        return default
+    val = body[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"'{key}' must be an integer")
+    if min_value is not None and val < min_value:
+        raise ValueError(f"'{key}' must be >= {min_value}, got {val}")
+    return val
+
+
+def _content_type_media(raw_ct: str) -> str:
+    return (raw_ct or "").split(";", 1)[0].strip().lower()
+
+
+def _inject_csrf_token(html_text: str, token: str) -> bytes:
+    import re as _re
+
+    meta_tag = f'<meta name="conference-token" content="{html.escape(token, quote=True)}" />'
+    existing_re = _re.compile(r'<meta\s+name="conference-token"\s+content="[^"]*"\s*/?>')
+    if existing_re.search(html_text):
+        return existing_re.sub(meta_tag, html_text, count=1).encode("utf-8")
+    if "</head>" in html_text:
+        return html_text.replace("</head>", f"  {meta_tag}\n</head>", 1).encode("utf-8")
+    return (meta_tag + "\n" + html_text).encode("utf-8")
 
 
 def _make_handler(
@@ -32,11 +92,102 @@ def _make_handler(
     rooms_dir_override: str | None = None,
     run_manager: cr.ConferenceRunManager,
     ask_fn: Callable[..., dict[str, Any]] | None = None,
+    csrf_token: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    server_csrf_token = csrf_token or secrets.token_urlsafe(32)
+
     class ConferenceHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Quiet default stderr request spam during normal use and unit tests.
             return
+
+        def _security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+
+        def _allowed_hosts_and_origins(self) -> tuple[set[str], set[str], int]:
+            bound_host, bound_port = self.server.server_address[:2]
+            hosts = set(_LOOPBACK_HOSTS)
+            bh = str(bound_host or "").strip("[]").lower()
+            if bh and bh not in ("0.0.0.0", "::"):
+                hosts.add(bh)
+            origins: set[str] = set()
+            for h in hosts:
+                fmt_h = f"[{h}]" if ":" in h else h
+                origins.add(f"http://{fmt_h}:{bound_port}")
+                if bound_port == 80:
+                    origins.add(f"http://{fmt_h}")
+            return hosts, origins, int(bound_port)
+
+        def _validate_request_security(self, *, mutating: bool = False) -> bool:
+            """Validate Host, Origin, Sec-Fetch-Site, CSRF token, and Content-Type.
+
+            Non-browser local API clients (e.g., curl / Python scripts) may omit
+            Origin, Sec-Fetch-Site, and X-Conference-Token when Host matches this
+            localhost server and Content-Type is application/json (or empty body on
+            /stop and DELETE). Browsers always attach Origin on cross-origin mutating
+            requests and block non-simple application/json via CORS preflight.
+            """
+            allowed_hosts, allowed_origins, bound_port = self._allowed_hosts_and_origins()
+
+            raw_host = self.headers.get("Host")
+            parsed_host = _parse_host_header(raw_host or "")
+            if not parsed_host:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Disallowed or missing Host header"})
+                return False
+            req_host, req_port = parsed_host
+            if req_host not in allowed_hosts:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Disallowed Host header"})
+                return False
+            if req_port is not None and req_port != bound_port:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Disallowed Host port"})
+                return False
+            if req_port is None and bound_port != 80:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Host header must include server port"})
+                return False
+
+            if not mutating:
+                return True
+
+            if "Origin" in self.headers:
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin not in allowed_origins:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Disallowed Origin header"})
+                    return False
+
+            if "Sec-Fetch-Site" in self.headers:
+                sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sfs not in ("same-origin", "none"):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Disallowed Sec-Fetch-Site header"})
+                    return False
+
+            if "X-Conference-Token" in self.headers:
+                provided = (self.headers.get("X-Conference-Token") or "").strip()
+                if not provided or not secrets.compare_digest(provided, server_csrf_token):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid X-Conference-Token"})
+                    return False
+
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                content_len = int(raw_len)
+            except ValueError:
+                content_len = -1
+            raw_ct = self.headers.get("Content-Type")
+            media = _content_type_media(raw_ct or "")
+            if raw_ct is not None and media != "application/json":
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": "Content-Type must be application/json"},
+                )
+                return False
+            if content_len > 0 and media != "application/json":
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": "Content-Type must be application/json"},
+                )
+                return False
+            return True
 
         def _ctx(self) -> tuple[dict[str, Any], pathlib.Path, list[dict[str, Any]]]:
             cfg = cr.load_config(base_dir, rooms_dir_override=rooms_dir_override)
@@ -50,6 +201,7 @@ def _make_handler(
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self._security_headers()
             self.end_headers()
             self.wfile.write(raw)
 
@@ -58,6 +210,7 @@ def _make_handler(
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self._security_headers()
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -94,6 +247,8 @@ def _make_handler(
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._validate_request_security(mutating=False):
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -103,9 +258,10 @@ def _make_handler(
                     if not UI_FILE.is_file():
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "ui.html not found"})
                         return
+                    html_bytes = _inject_csrf_token(UI_FILE.read_text(encoding="utf-8"), server_csrf_token)
                     self._send_bytes(
                         HTTPStatus.OK,
-                        UI_FILE.read_bytes(),
+                        html_bytes,
                         "text/html; charset=utf-8",
                     )
                     return
@@ -149,12 +305,13 @@ def _make_handler(
                         self._send_json(HTTPStatus.OK, {"room": room})
                         return
                     if len(parts) == 2 and parts[1] == "export":
+                        tid = cr.validate_room_id(parts[0])
                         fmt = (qs.get("format") or ["md"])[0].lower()
-                        exp = cr.export_markdown(rdir, parts[0], write_file=True)
+                        exp = cr.export_markdown(rdir, tid, write_file=False)
                         if fmt == "json":
                             self._send_json(HTTPStatus.OK, exp)
                         else:
-                            fname = f"{exp['id']}-transcript.md"
+                            fname = f"{tid}-transcript.md"
                             self._send_bytes(
                                 HTTPStatus.OK,
                                 exp["markdown"].encode("utf-8"),
@@ -168,6 +325,8 @@ def _make_handler(
                 self._handle_error(exc)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._validate_request_security(mutating=True):
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
@@ -214,12 +373,21 @@ def _make_handler(
                             text = str(body.get("text") or "").strip()
                             target_id = str(body.get("target_id") or "everyone").strip()
                             speaker = str(body.get("speaker") or cfg["user_name"]).strip() or cfg["user_name"]
-                            room = cr.post_message(rdir, tid, text, target_id=target_id, speaker=speaker)
-                            if body.get("run_round"):
+                            run_after = bool(body.get("run_round"))
+                            mode = "round"
+                            rounds = 1
+                            prompt = ""
+                            wait_s = None
+                            if run_after:
                                 mode = str(body.get("mode") or "round").strip().lower()
-                                rounds = int(body.get("rounds") or 1)
+                                rounds = _parse_int_field(body, "rounds", 1, min_value=1)
                                 prompt = str(body.get("prompt") or "").strip()
-                                wait_s = body.get("wait_s")
+                                wait_s = _parse_int_field(body, "wait_s", None, min_value=1)
+                                if run_manager.is_running(tid):
+                                    raise RuntimeError("Round already running for this room")
+                                cr.plan_round(rdir, tid, mode=mode, target_id=target_id, rounds=rounds, config=cfg)
+                            room = cr.post_message(rdir, tid, text, target_id=target_id, speaker=speaker)
+                            if run_after:
                                 room = run_manager.start_round_async(
                                     rdir,
                                     tid,
@@ -228,7 +396,7 @@ def _make_handler(
                                     prompt=prompt,
                                     config=cfg,
                                     ask_fn=ask_fn,
-                                    wait_s=int(wait_s) if wait_s is not None else None,
+                                    wait_s=wait_s,
                                     rounds=rounds,
                                 )
                             self._send_json(HTTPStatus.OK, {"room": room})
@@ -257,8 +425,8 @@ def _make_handler(
                             mode = str(body.get("mode") or "round").strip().lower()
                             target_id = str(body.get("target_id") or "everyone").strip()
                             prompt = str(body.get("prompt") or "").strip()
-                            rounds = int(body.get("rounds") or 1)
-                            wait_s = body.get("wait_s")
+                            rounds = _parse_int_field(body, "rounds", 1, min_value=1)
+                            wait_s = _parse_int_field(body, "wait_s", None, min_value=1)
                             room = run_manager.start_round_async(
                                 rdir,
                                 tid,
@@ -267,7 +435,7 @@ def _make_handler(
                                 prompt=prompt,
                                 config=cfg,
                                 ask_fn=ask_fn,
-                                wait_s=int(wait_s) if wait_s is not None else None,
+                                wait_s=wait_s,
                                 rounds=rounds,
                             )
                             self._send_json(HTTPStatus.OK, {"room": room})
@@ -283,6 +451,8 @@ def _make_handler(
                 self._handle_error(exc)
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if not self._validate_request_security(mutating=True):
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
@@ -299,6 +469,16 @@ def _make_handler(
             except Exception as exc:
                 self._handle_error(exc)
 
+        def do_PUT(self) -> None:  # noqa: N802
+            if not self._validate_request_security(mutating=True):
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {urllib.parse.urlsplit(self.path).path}"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            if not self._validate_request_security(mutating=True):
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {urllib.parse.urlsplit(self.path).path}"})
+
     return ConferenceHandler
 
 
@@ -313,13 +493,17 @@ def make_server(
     """Create a configured `ThreadingHTTPServer` instance (port=0 picks an ephemeral port)."""
     root = pathlib.Path(base_dir).resolve() if base_dir else pathlib.Path.cwd().resolve()
     run_mgr = cr.ConferenceRunManager()
+    csrf_token = secrets.token_urlsafe(32)
     handler = _make_handler(
         root,
         rooms_dir_override=rooms_dir_override,
         run_manager=run_mgr,
         ask_fn=ask_fn,
+        csrf_token=csrf_token,
     )
-    return ThreadingHTTPServer((host, port), handler)
+    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd.csrf_token = csrf_token  # type: ignore[attr-defined]
+    return httpd
 
 
 def run_server(

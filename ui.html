@@ -713,6 +713,8 @@
       activeId: null,
       room: null,
       pollTimer: null,
+      roomReqSeq: 0,
+      pollFailures: 0,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -736,10 +738,28 @@
       el.classList.add("show");
     }
 
+    function getCsrfToken() {
+      const el = document.querySelector('meta[name="conference-token"]');
+      return el ? (el.getAttribute("content") || "") : "";
+    }
+
     async function api(url, opts = {}) {
+      const method = String(opts.method || "GET").toUpperCase();
+      const headers = { ...(opts.headers || {}) };
+      const isMutating = method === "POST" || method === "DELETE" || method === "PUT" || method === "PATCH";
+      if (isMutating) {
+        const tok = getCsrfToken();
+        if (tok) headers["X-Conference-Token"] = tok;
+        if (!headers["Content-Type"] && opts.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+        }
+      } else if (!headers["Content-Type"] && opts.body !== undefined) {
+        headers["Content-Type"] = "application/json";
+      }
       const res = await fetch(url, {
-        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
         ...opts,
+        method,
+        headers,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -748,25 +768,45 @@
 
     function stopPolling() {
       if (state.pollTimer) {
-        clearInterval(state.pollTimer);
+        clearTimeout(state.pollTimer);
         state.pollTimer = null;
       }
     }
 
-    function startPolling() {
-      if (state.pollTimer || !state.activeId) return;
-      state.pollTimer = setInterval(async () => {
-        if (!state.activeId) { stopPolling(); return; }
+    function scheduleNextPoll(delayMs = 1200) {
+      stopPolling();
+      if (!state.activeId) return;
+      state.pollTimer = setTimeout(async () => {
+        state.pollTimer = null;
+        const targetId = state.activeId;
+        if (!targetId) return;
+        const reqSeq = ++state.roomReqSeq;
         try {
-          const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}`);
+          const data = await api(`/api/rooms/${encodeURIComponent(targetId)}`);
+          if (state.activeId !== targetId || reqSeq !== state.roomReqSeq) return;
+          state.pollFailures = 0;
           state.room = data.room;
           renderRoom();
           await refreshRoomsList(false);
-          if (state.room.floor_state !== "running") stopPolling();
+          if (state.activeId === targetId && state.room && state.room.floor_state === "running") {
+            scheduleNextPoll(1200);
+          }
         } catch (err) {
-          stopPolling();
+          if (state.activeId !== targetId || reqSeq !== state.roomReqSeq) return;
+          state.pollFailures += 1;
+          if (state.pollFailures >= 3) {
+            showError(`Live update polling failed (${state.pollFailures}x): ${err.message}`);
+          }
+          if (state.pollFailures < 6) {
+            scheduleNextPoll(Math.min(5000, 1200 * state.pollFailures));
+          }
         }
-      }, 1200);
+      }, delayMs);
+    }
+
+    function startPolling() {
+      if (state.pollTimer || !state.activeId) return;
+      scheduleNextPoll(1200);
     }
 
     function renderMeta() {
@@ -938,11 +978,20 @@
     async function selectRoom(tid) {
       showError("");
       stopPolling();
-      state.activeId = tid;
-      const data = await api(`/api/rooms/${encodeURIComponent(tid)}`);
-      state.room = data.room;
-      renderRoomsList();
-      renderRoom();
+      state.pollFailures = 0;
+      const targetId = tid;
+      state.activeId = targetId;
+      const reqSeq = ++state.roomReqSeq;
+      try {
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}`);
+        if (state.activeId !== targetId || reqSeq !== state.roomReqSeq) return;
+        state.room = data.room;
+        renderRoomsList();
+        renderRoom();
+      } catch (err) {
+        if (state.activeId !== targetId || reqSeq !== state.roomReqSeq) return;
+        showError(`Failed to load room: ${err.message}`);
+      }
     }
 
     async function createRoom() {
@@ -967,6 +1016,8 @@
         $("nrBrief").value = "";
         document.querySelectorAll("#newRoomModal input[type=checkbox]").forEach((c) => c.checked = false);
         await refreshRoomsList(false);
+        state.roomReqSeq += 1;
+        state.pollFailures = 0;
         state.activeId = data.room.id;
         state.room = data.room;
         renderRoomsList();
@@ -977,11 +1028,14 @@
     }
 
     async function removeParticipant(pid) {
-      if (!state.activeId) return;
+      const targetId = state.activeId;
+      if (!targetId) return;
       try {
-        const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}/participants/${encodeURIComponent(pid)}`, {
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}/participants/${encodeURIComponent(pid)}`, {
           method: "DELETE",
         });
+        if (state.activeId !== targetId) return;
+        state.roomReqSeq += 1;
         state.room = data.room;
         renderRoom();
       } catch (err) {
@@ -990,7 +1044,8 @@
     }
 
     async function inviteParticipant() {
-      if (!state.activeId) return;
+      const targetId = state.activeId;
+      if (!targetId) return;
       const kind = $("invKind").value;
       let spec;
       if (kind === "persona") {
@@ -1001,13 +1056,15 @@
         spec = { kind: "manual", name: $("invManualName").value.trim() || "Guest" };
       }
       try {
-        const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}/participants`, {
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}/participants`, {
           method: "POST",
           body: JSON.stringify({ participants: [spec] }),
         });
         $("inviteModal").classList.remove("open");
         $("invModel").value = "";
         $("invManualName").value = "";
+        if (state.activeId !== targetId) return;
+        state.roomReqSeq += 1;
         state.room = data.room;
         renderRoom();
       } catch (err) {
@@ -1016,16 +1073,19 @@
     }
 
     async function postNote() {
-      if (!state.activeId) return;
+      const targetId = state.activeId;
+      if (!targetId) return;
       const text = $("txtPrompt").value.trim();
       if (!text) return;
       showError("");
       try {
-        const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}/message`, {
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}/message`, {
           method: "POST",
           body: JSON.stringify({ text, target_id: $("selTarget").value }),
         });
         $("txtPrompt").value = "";
+        if (state.activeId !== targetId) return;
+        state.roomReqSeq += 1;
         state.room = data.room;
         renderRoom();
         await refreshRoomsList(false);
@@ -1035,11 +1095,12 @@
     }
 
     async function runRound() {
-      if (!state.activeId) return;
+      const targetId = state.activeId;
+      if (!targetId) return;
       showError("");
       const prompt = $("txtPrompt").value.trim();
       try {
-        const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}/round`, {
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}/round`, {
           method: "POST",
           body: JSON.stringify({
             mode: $("selMode").value,
@@ -1049,6 +1110,9 @@
           }),
         });
         $("txtPrompt").value = "";
+        if (state.activeId !== targetId) return;
+        state.roomReqSeq += 1;
+        state.pollFailures = 0;
         state.room = data.room;
         renderRoom();
         startPolling();
@@ -1058,9 +1122,12 @@
     }
 
     async function stopFloor() {
-      if (!state.activeId) return;
+      const targetId = state.activeId;
+      if (!targetId) return;
       try {
-        const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}/stop`, { method: "POST" });
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}/stop`, { method: "POST" });
+        if (state.activeId !== targetId) return;
+        state.roomReqSeq += 1;
         state.room = data.room;
         renderRoom();
       } catch (err) {
@@ -1069,13 +1136,14 @@
     }
 
     async function addManualTurn() {
-      if (!state.activeId) return;
+      const targetId = state.activeId;
+      if (!targetId) return;
       const text = $("manText").value.trim();
       const speaker = $("manSpeaker").value.trim() || "Guest";
       if (!text) { showError("Paste a reply before adding a manual turn."); return; }
       showError("");
       try {
-        const data = await api(`/api/rooms/${encodeURIComponent(state.activeId)}/turn`, {
+        const data = await api(`/api/rooms/${encodeURIComponent(targetId)}/turn`, {
           method: "POST",
           body: JSON.stringify({
             speaker,
@@ -1086,6 +1154,8 @@
         });
         $("manText").value = "";
         $("manualDrawer").classList.remove("open");
+        if (state.activeId !== targetId) return;
+        state.roomReqSeq += 1;
         state.room = data.room;
         renderRoom();
         await refreshRoomsList(false);
