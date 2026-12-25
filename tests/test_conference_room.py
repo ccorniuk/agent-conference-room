@@ -990,6 +990,21 @@ class TestHTTPServer(unittest.TestCase):
         self.assertIn("text/markdown", headers.get("Content-Type", ""))
         self.assertIn("Manual summary", md)
 
+    def test_packaged_ui_matches_and_fallback_loads(self) -> None:
+        root_ui = Path(__file__).resolve().parent.parent / "ui.html"
+        pkg_ui = Path(__file__).resolve().parent.parent / "agent_conference_room" / "ui.html"
+        self.assertTrue(pkg_ui.is_file(), "Bundled agent_conference_room/ui.html is missing")
+        self.assertEqual(root_ui.read_bytes(), pkg_ui.read_bytes())
+
+        orig_ui = server.UI_FILE
+        try:
+            server.UI_FILE = Path(self.tmp.name) / "nonexistent-ui.html"
+            text = server._read_ui_text()
+            self.assertIsNotNone(text)
+            self.assertIn("Agent Conference Room", text or "")
+        finally:
+            server.UI_FILE = orig_ui
+
 
 if __name__ == "__main__":
     unittest.main()

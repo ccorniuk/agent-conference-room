@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import importlib.resources
 import json
 import pathlib
 import secrets
@@ -27,6 +28,16 @@ import conference_room as cr  # noqa: E402
 UI_FILE = SCRIPT_DIR / "ui.html"
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _read_ui_text() -> str | None:
+    """Read `ui.html` from the repo directory, falling back to packaged data."""
+    if UI_FILE.is_file():
+        return UI_FILE.read_text(encoding="utf-8")
+    try:
+        return importlib.resources.files("agent_conference_room").joinpath("ui.html").read_text(encoding="utf-8")
+    except (FileNotFoundError, ModuleNotFoundError, OSError):
+        return None
 
 
 def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
@@ -255,10 +266,11 @@ def _make_handler(
 
             try:
                 if path in ("/", "/index.html", "/ui.html"):
-                    if not UI_FILE.is_file():
+                    ui_text = _read_ui_text()
+                    if ui_text is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "ui.html not found"})
                         return
-                    html_bytes = _inject_csrf_token(UI_FILE.read_text(encoding="utf-8"), server_csrf_token)
+                    html_bytes = _inject_csrf_token(ui_text, server_csrf_token)
                     self._send_bytes(
                         HTTPStatus.OK,
                         html_bytes,

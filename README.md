@@ -2,9 +2,9 @@
 
 A local, zero-dependency multi-agent conference room built on Python 3.10+ stdlib. Seat different CLI models or custom personas around one shared, verbatim transcript — with human-gated floor controls, bounded back-and-forth (A2A) loops, and least-privilege capability profiles.
 
-No Docker. No database. No `pip install`.
+No Docker. No database. Zero third-party dependencies — run directly or install with `pip`.
 
-## Two Ways to Run It
+## Three Ways to Run It
 
 ### 1. Single-File CLI (Drop-in script)
 
@@ -28,6 +28,16 @@ python conference_room.py serve
 ```
 
 That opens `http://127.0.0.1:8787` (pass `--no-browser` or `--port 9000` to customize).
+
+### 3. Install with `pip` (from GitHub)
+
+```bash
+pip install git+https://github.com/ccorniuk/agent-conference-room.git
+conference-room init
+conference-room serve
+```
+
+Also installs the `agent-conference-room` command alias.
 
 ## Supported Providers
 
