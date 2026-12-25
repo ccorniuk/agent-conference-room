@@ -16,6 +16,7 @@ import argparse
 import copy
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -2201,13 +2202,22 @@ def main(argv: list[str] | None = None) -> int:
         if srv_path.is_file():
             if script_dir not in sys.path:
                 sys.path.insert(0, script_dir)
-            try:
-                import server as conf_server  # noqa: PLC0415
-            except ImportError:
-                conf_server = None
-        if conf_server is None or conf_server._read_ui_text() is None:
+            mod_name = "_agent_conference_room_server"
+            spec = importlib.util.spec_from_file_location(mod_name, srv_path)
+            if spec is not None and spec.loader is not None:
+                loaded_mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = loaded_mod
+                try:
+                    spec.loader.exec_module(loaded_mod)
+                except BaseException:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                conf_server = loaded_mod
+        read_ui = getattr(conf_server, "_read_ui_text", None)
+        if conf_server is None or not callable(read_ui) or read_ui() is None:
             sys.stderr.write(
-                "Web UI files (server.py and ui.html) were not found next to conference_room.py.\n"
+                "Web UI files (server.py and ui.html) were not found next to conference_room.py,\n"
+                "or the adjacent server.py is incompatible.\n"
                 "You are running the standalone single-file CLI script.\n"
                 "To use the browser Whiteboard UI, clone the full repo:\n"
                 "  https://github.com/ccorniuk/agent-conference-room\n"

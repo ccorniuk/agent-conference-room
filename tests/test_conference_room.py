@@ -1005,40 +1005,169 @@ class TestHTTPServer(unittest.TestCase):
         finally:
             server.UI_FILE = orig_ui
 
-    def test_serve_cli_uses_packaged_ui_when_adjacent_ui_missing(self) -> None:
-        import io
+    def _make_fake_httpd_class(self) -> tuple[type, list[tuple[str, int]]]:
+        calls: list[tuple[str, int]] = []
 
+        class _FakeHTTPD:
+            def __init__(self, addr: tuple[str, int], handler: object) -> None:
+                calls.append(addr)
+                self.server_address = ("127.0.0.1", addr[1] or 12345)
+                self.served = False
+                self.closed = False
+
+            def serve_forever(self) -> None:
+                self.served = True
+
+            def server_close(self) -> None:
+                self.closed = True
+
+        return _FakeHTTPD, calls
+
+    def test_serve_cli_uses_packaged_ui_when_adjacent_ui_missing(self) -> None:
+        import http.server
+        import importlib.resources
+        import io
+        import webbrowser
+
+        repo_server = Path(__file__).resolve().parent.parent / "server.py"
         fake_site = Path(self.tmp.name) / "site-packages"
         fake_site.mkdir()
-        (fake_site / "server.py").write_text("", encoding="utf-8")
-        orig_ui = server.UI_FILE
+        shutil.copy2(repo_server, fake_site / "server.py")
+        fake_httpd, calls = self._make_fake_httpd_class()
+        mod_name = "_agent_conference_room_server"
+        orig_mod = sys.modules.pop(mod_name, None)
         try:
-            server.UI_FILE = fake_site / "ui.html"
             with (
                 mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
                 mock.patch.object(sys, "path", list(sys.path)),
-                mock.patch.object(server, "run_server") as run_mock,
+                mock.patch.object(http.server, "ThreadingHTTPServer", fake_httpd),
+                mock.patch.object(webbrowser, "open") as open_mock,
             ):
                 rc = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
             self.assertEqual(rc, 0)
-            run_mock.assert_called_once()
-            self.assertEqual(run_mock.call_args.kwargs["port"], 0)
-            self.assertFalse(run_mock.call_args.kwargs["open_browser"])
+            self.assertEqual(calls, [("127.0.0.1", 0)])
+            open_mock.assert_not_called()
 
             stderr_buf = io.StringIO()
+            calls.clear()
             with (
                 mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
                 mock.patch.object(sys, "path", list(sys.path)),
-                mock.patch.object(server, "_read_ui_text", return_value=None),
-                mock.patch.object(server, "run_server") as run_mock,
+                mock.patch.object(importlib.resources, "files", side_effect=FileNotFoundError("no ui")),
+                mock.patch.object(http.server, "ThreadingHTTPServer", fake_httpd),
                 mock.patch.object(sys, "stderr", stderr_buf),
             ):
                 rc_missing = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
             self.assertEqual(rc_missing, 2)
             self.assertIn("standalone single-file CLI script", stderr_buf.getvalue())
-            run_mock.assert_not_called()
+            self.assertEqual(calls, [])
         finally:
-            server.UI_FILE = orig_ui
+            if orig_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
+
+    def test_serve_ignores_cached_unrelated_server_module(self) -> None:
+        import http.server
+        import types
+        import webbrowser
+
+        repo_server = Path(__file__).resolve().parent.parent / "server.py"
+        fake_site = Path(self.tmp.name) / "isolated-site"
+        fake_site.mkdir()
+        adj_server = fake_site / "server.py"
+        shutil.copy2(repo_server, adj_server)
+
+        poison_server = types.ModuleType("server")
+
+        def _should_not_be_called(*args: object, **kwargs: object) -> None:
+            raise AssertionError("cached unrelated sys.modules['server'] was used")
+
+        poison_server._read_ui_text = _should_not_be_called  # type: ignore[attr-defined]
+        poison_server.run_server = _should_not_be_called  # type: ignore[attr-defined]
+
+        fake_httpd, calls = self._make_fake_httpd_class()
+        mod_name = "_agent_conference_room_server"
+        orig_server = sys.modules.get("server")
+        orig_mod = sys.modules.pop(mod_name, None)
+        sys.modules["server"] = poison_server
+        try:
+            with (
+                mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                mock.patch.object(sys, "path", list(sys.path)),
+                mock.patch.object(http.server, "ThreadingHTTPServer", fake_httpd),
+                mock.patch.object(webbrowser, "open") as open_mock,
+            ):
+                rc = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [("127.0.0.1", 0)])
+            open_mock.assert_not_called()
+            self.assertIs(sys.modules.get("server"), poison_server)
+            loaded = sys.modules.get(mod_name)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(Path(loaded.__file__).resolve(), adj_server.resolve())
+        finally:
+            if orig_server is None:
+                sys.modules.pop("server", None)
+            else:
+                sys.modules["server"] = orig_server
+            if orig_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
+
+    def test_serve_surfaces_internal_import_error(self) -> None:
+        fake_site = Path(self.tmp.name) / "broken-import-site"
+        fake_site.mkdir()
+        (fake_site / "server.py").write_text(
+            "import definitely_missing_internal_dep_xyz\n",
+            encoding="utf-8",
+        )
+        mod_name = "_agent_conference_room_server"
+        orig_mod = sys.modules.pop(mod_name, None)
+        try:
+            with (
+                mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                mock.patch.object(sys, "path", list(sys.path)),
+            ):
+                with self.assertRaises(ModuleNotFoundError) as ctx:
+                    cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+            self.assertIn("definitely_missing_internal_dep_xyz", str(ctx.exception))
+            self.assertNotIn(mod_name, sys.modules)
+        finally:
+            if orig_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
+
+    def test_serve_incompatible_server_returns_exit_2(self) -> None:
+        import io
+
+        mod_name = "_agent_conference_room_server"
+        orig_mod = sys.modules.pop(mod_name, None)
+        try:
+            for label, src in (
+                ("missing", "def unrelated():\n    return True\n"),
+                ("noncallable", "_read_ui_text = 'not-callable'\n"),
+            ):
+                fake_site = Path(self.tmp.name) / f"incompat-{label}"
+                fake_site.mkdir()
+                (fake_site / "server.py").write_text(src, encoding="utf-8")
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                    mock.patch.object(sys, "path", list(sys.path)),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                ):
+                    rc = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+                self.assertEqual(rc, 2)
+                self.assertIn("incompatible", stderr_buf.getvalue())
+                self.assertIn("standalone single-file CLI script", stderr_buf.getvalue())
+        finally:
+            if orig_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
 
 
 if __name__ == "__main__":
