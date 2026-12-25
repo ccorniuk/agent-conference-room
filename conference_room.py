@@ -2196,9 +2196,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "serve":
         script_dir = str(pathlib.Path(__file__).resolve().parent)
-        ui_path = pathlib.Path(script_dir) / "ui.html"
         srv_path = pathlib.Path(script_dir) / "server.py"
-        if not srv_path.is_file() or not ui_path.is_file():
+        conf_server = None
+        if srv_path.is_file():
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            try:
+                import server as conf_server  # noqa: PLC0415
+            except ImportError:
+                conf_server = None
+        if conf_server is None or conf_server._read_ui_text() is None:
             sys.stderr.write(
                 "Web UI files (server.py and ui.html) were not found next to conference_room.py.\n"
                 "You are running the standalone single-file CLI script.\n"
@@ -2206,9 +2213,6 @@ def main(argv: list[str] | None = None) -> int:
                 "  https://github.com/ccorniuk/agent-conference-room\n"
             )
             return 2
-        if script_dir not in sys.path:
-            sys.path.insert(0, script_dir)
-        import server as conf_server  # noqa: PLC0415
 
         conf_server.run_server(
             base_dir=base_dir,

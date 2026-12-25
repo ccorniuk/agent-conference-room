@@ -1005,6 +1005,41 @@ class TestHTTPServer(unittest.TestCase):
         finally:
             server.UI_FILE = orig_ui
 
+    def test_serve_cli_uses_packaged_ui_when_adjacent_ui_missing(self) -> None:
+        import io
+
+        fake_site = Path(self.tmp.name) / "site-packages"
+        fake_site.mkdir()
+        (fake_site / "server.py").write_text("", encoding="utf-8")
+        orig_ui = server.UI_FILE
+        try:
+            server.UI_FILE = fake_site / "ui.html"
+            with (
+                mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                mock.patch.object(sys, "path", list(sys.path)),
+                mock.patch.object(server, "run_server") as run_mock,
+            ):
+                rc = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+            self.assertEqual(rc, 0)
+            run_mock.assert_called_once()
+            self.assertEqual(run_mock.call_args.kwargs["port"], 0)
+            self.assertFalse(run_mock.call_args.kwargs["open_browser"])
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(cr, "__file__", str(fake_site / "conference_room.py")),
+                mock.patch.object(sys, "path", list(sys.path)),
+                mock.patch.object(server, "_read_ui_text", return_value=None),
+                mock.patch.object(server, "run_server") as run_mock,
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc_missing = cr.main(["--dir", str(self.base), "serve", "--no-browser", "--port", "0"])
+            self.assertEqual(rc_missing, 2)
+            self.assertIn("standalone single-file CLI script", stderr_buf.getvalue())
+            run_mock.assert_not_called()
+        finally:
+            server.UI_FILE = orig_ui
+
 
 if __name__ == "__main__":
     unittest.main()
